@@ -1,300 +1,301 @@
-"""Optimal 15-puzzle solver: IDA* with Manhattan + linear conflicts,
-switching to a 4-4-4-3 additive disjoint pattern database on hard boards.
+"""Canonical optimal 15-puzzle solver (make.fun speed sprint).
 
-Reads /input/<id>.in (first line: board count T, then T boards of 4x4
-integers) and writes /output/<id>.out with one answer per board: the
-canonical shortest move sequence (moves ordered D, L, R, U; letters name
-the blank's motion), an empty line for the goal board, or "unsolvable".
+For every board in the input file this writes the lexicographically
+first shortest solution in the move order D < L < R < U (letters name
+the blank's motion), an empty line for the goal board, or the word
+"unsolvable". Depth-first IDA* that tries moves in D, L, R, U order
+and stops at the first solution of the optimal length produces
+exactly that canonical sequence.
 
-Search design:
-  * Each board is routed on its own features. A lean IDA* guided by
-    incremental Manhattan distance plus linear conflicts handles easy
-    boards with no table loading at all.
-  * The PDB-guided IDA* uses the heuristic max(row-group sum,
-    column-group sum) over the disjoint groups {1-4}, {5-8}, {9-12},
-    {13-15} (columns reuse the same tables through transposed
-    positions). The tables and that search live in pdb_mod.py,
-    imported lazily on first PDB use and decoded once per process,
-    so a batch solved entirely by the lean search never pays to
-    compile or decode them; if pdb_mod cannot be imported, every
-    board stays on the lean search. A pre-scan of the batch's
-    unique solvable boards
-    predicts each board's PDB saving from its root bound (Manhattan
-    distance plus linear conflicts); the tables are decoded up front
-    only for a small batch whose predicted savings repay the decode
-    or a small batch whose boards are uniformly deep. Shallow
-    batches never decode it.
-  * Once the tables are loaded, a board whose root bound and linear
-    conflicts predict a large lean search goes straight to the PDB
-    search; any other board starts on the lean search with a small
-    per-board node budget and is re-solved with the PDB search if it
-    exhausts that budget. Before the tables are loaded, a board
-    whose predicted saving is exceptional switches to the PDB
-    search at its lean budget; any other board simply continues its
-    lean search past the budget, so no search work is thrown away.
-    A batch with a single unique solvable board gives the lean
-    search a much larger budget, because one board rarely repays
-    the decode.
-  * No transposition table: at the bounds these tests reach, its
-    overhead outweighs its pruning.
-  * Repeated boards in one test are answered from a result cache.
+Two searches share the work:
+
+* A lean IDA* guided by Manhattan distance plus linear conflicts,
+  both maintained incrementally. It needs no loaded tables, so easy
+  batches never pay any setup beyond a few small delta tables.
+* A pattern-database IDA* guided by h = max(row sum, column sum)
+  over the disjoint tile groups {1-4}, {5-8}, {9-12}, {13-15}
+  (columns reuse the same tables through transposed positions).
+  The tables and that search live in pdb_mod.py and are imported
+  lazily; if the import fails, every board stays on the lean
+  search, which is still exact.
+
+A pre-scan predicts, from each unique solvable board's root bound,
+how many lean nodes the PDB would save. The tables are decoded up
+front only for a small batch whose predicted saving repays the
+decode (or a small uniformly deep batch). Per board, the lean
+search runs under a node budget; a board that exhausts its budget
+switches to the PDB search when the switch is predicted to pay,
+and otherwise simply continues in place so no work is discarded.
+Repeated boards are answered from a cache, and the root features
+priced during the pre-scan are cached alongside, so no board's
+root is priced twice.
+
+Speed notes for this revision: the lean search prices the Manhattan
+part of a child before touching any linear-conflict bookkeeping, so
+children that already break the bound on Manhattan distance alone
+cost one table lookup; conflict-penalty transitions are indexed by
+precomputed row offsets, so pricing a surviving child is three
+adds and byte fetches with no multiplication; both searches
+iterate over move lists that
+already exclude the immediate reversal, indexed by (blank, previous
+blank) with slot 16 meaning "no previous move"; and the PDB search
+keeps a transposition table on iterations whose bound reaches 24.
 """
 
 import os
 import sys
 
-# --------------------------------------------------------------------------
-# Static tables
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Board geometry and heuristic tables
+# ---------------------------------------------------------------------------
 
-# SH[cell] = bit shift of the cell's nibble in the packed board integer.
-SH = tuple(4 * c for c in range(16))
+# GOAL[tile] = goal cell of the tile (tile 0 is the blank, goal 15).
+GOAL = tuple((t - 1) if t else 15 for t in range(16))
 
-# TPOS[cell] = transposed cell index (row/column swapped).
-TPOS = tuple((c % 4) * 4 + c // 4 for c in range(16))
-
-# MD[tile * 16 + cell] = Manhattan distance of tile from its goal cell.
-MD = tuple(
-    abs((t - 1) // 4 - c // 4) + abs((t - 1) % 4 - c % 4) if t else 0
+# MDIST[tile * 16 + cell] = Manhattan distance from cell to goal.
+MDIST = tuple(
+    abs(GOAL[t] // 4 - c // 4) + abs(GOAL[t] % 4 - c % 4) if t else 0
     for t in range(16)
     for c in range(16)
 )
 
-# MV[blank] = moves in canonical order D, L, R, U as
-# (new_blank, letter, kind, new_row, new_col, pair_code, shift, smask),
-# where kind is 0..3 for D, L, R, U, pair_code = 16 * the index of
-# the (blank, new_blank) pair in PAIRS (the per-tile delta tables
-# below are indexed by pair_code | tile), shift = 4 * new_blank,
-# and smask swaps the blank nibble with new_blank's nibble when
-# multiplied by the moved tile.
-def _build_moves():
+# TRANSPOSE[cell] = cell with row and column swapped.
+TRANSPOSE = tuple((c % 4) * 4 + c // 4 for c in range(16))
+
+# Move kinds, in canonical order: 0=D, 1=L, 2=R, 3=U.
+_LETTERS = "DLRU"
+_DELTA = (4, -1, 1, -4)  # blank displacement per kind
+
+
+def _neighbours():
+    """MOVES[blank]: canonical moves as (new_blank, letter, kind, pair).
+
+    `pair` identifies the ordered (blank, new_blank) couple; the
+    per-tile delta tables below are indexed by pair * 16 + tile.
+    """
     moves = []
+    pair_id = {}
     pairs = []
-    pair_index = {}
     for b in range(16):
-        r, c = divmod(b, 4)
-        opts = []
-        if r < 3:
-            opts.append((b + 4, "D", 0))
-        if c > 0:
-            opts.append((b - 1, "L", 1))
-        if c < 3:
-            opts.append((b + 1, "R", 2))
-        if r > 0:
-            opts.append((b - 4, "U", 3))
+        row, col = divmod(b, 4)
         entries = []
-        for nb, ch, kind in opts:
+        for kind in range(4):
+            if kind == 0 and row == 3:
+                continue
+            if kind == 1 and col == 0:
+                continue
+            if kind == 2 and col == 3:
+                continue
+            if kind == 3 and row == 0:
+                continue
+            nb = b + _DELTA[kind]
             key = (b, nb)
-            idx = pair_index.get(key)
-            if idx is None:
-                idx = len(pairs)
-                pair_index[key] = idx
+            pid = pair_id.get(key)
+            if pid is None:
+                pid = len(pairs)
+                pair_id[key] = pid
                 pairs.append(key)
-            entries.append(
-                (
-                    nb,
-                    ch,
-                    kind,
-                    nb >> 2,
-                    nb & 3,
-                    idx << 4,
-                    4 * nb,
-                    (1 << (4 * b)) | (1 << (4 * nb)),
-                )
-            )
+            entries.append((nb, _LETTERS[kind], kind, pid << 4))
         moves.append(tuple(entries))
     return tuple(moves), tuple(pairs)
 
 
-MV, PAIRS = _build_moves()
+MOVES, PAIRS = _neighbours()
 
-# Linear-conflict line table. A line (row or column) is encoded base 5:
-# each cell contributes 0 when its tile does not belong to the line, else
-# the tile's goal coordinate within the line plus one (1..4). The table
-# value is 2 * (tiles in line - longest already-ordered subsequence),
-# the admissible linear-conflict addition for that line. The 625 values
-# are tabulated directly so startup does not recompute them.
-LC = bytes.fromhex(
-    "00000000000002020202000002020200000002020000000002"
-    "00020202020204040404020204040402020204040202020204"
-    "00000202020002020202020204040402020204040202020204"
-    "00000002020002020202000002020202020204040202020204"
-    "00000000020002020202000002020200000002020202020204"
-    "00020202020204040404020204040402020204040202020204"
-    "02040404040406060606040406060604040406060404040406"
-    "02020404040204040404040406060604040406060404040406"
-    "02020204040204040404020204040404040406060404040406"
-    "02020202040204040404020204040402020204040404040406"
-    "00000202020002020202020204040402020204040202020204"
-    "00020202020204040404020404040402040404040204040404"
-    "02020404040204040404040406060604040406060404040406"
-    "02020204040204040404020204040404040406060404040406"
-    "02020202040204040404020204040402020204040404040406"
-    "00000002020002020202000002020202020204040202020204"
-    "00020202020204040404020204040402040404040204040404"
-    "00000202020002020202020204040402020404040202040404"
-    "02020204040204040404020204040404040406060404040406"
-    "02020202040204040404020204040402020204040404040406"
-    "00000000020002020202000002020200000002020202020204"
-    "00020202020204040404020204040402020204040204040404"
-    "00000202020002020202020204040402020204040202040404"
-    "00000002020002020202000002020202020204040202020404"
-    "02020202040204040404020204040402020204040404040406"
+# SLIM[blank * 17 + prev]: MOVES[blank] without the move back to
+# `prev`. prev ranges over 0..16; prev == 16 is the "no previous
+# move" sentinel used at the root, and excludes nothing because no
+# new_blank equals 16.
+SLIM = tuple(
+    tuple(e for e in MOVES[b] if e[0] != prev)
+    for b in range(16)
+    for prev in range(17)
 )
 
-# RV[tile * 16 + cell]: contribution of tile standing on cell to its row
-# line code. CV[tile * 16 + cell]: same for its column line code.
-_P5 = (1, 5, 25, 125)
-RV = tuple(
-    (_P5[c % 4] * ((t - 1) % 4 + 1) if t and (t - 1) // 4 == c // 4 else 0)
+# ---------------------------------------------------------------------------
+# Linear conflicts
+#
+# A row (or column) is summarised by a base-5 code: the cell at
+# position i of the line contributes digit * 5**i, where the digit
+# is 0 when the tile there does not belong to the line, else the
+# tile's goal coordinate inside the line plus one. LINE_LC[code] is
+# the line's conflict penalty 2 * (k - LIS), where k counts the
+# tiles belonging to the line and LIS is the length of the longest
+# subsequence already in goal order; tiles outside that subsequence
+# must leave the line and come back, costing two extra moves each.
+# ---------------------------------------------------------------------------
+
+_POW5 = (1, 5, 25, 125)
+
+
+def _line_lc_table():
+    table = bytearray(625)
+    for code in range(625):
+        seq = []
+        x = code
+        for _ in range(4):
+            d = x % 5
+            x //= 5
+            if d:
+                seq.append(d)
+        # Longest strictly increasing subsequence (values distinct).
+        tails = []
+        for v in seq:
+            lo, hi = 0, len(tails)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if tails[mid] < v:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo == len(tails):
+                tails.append(v)
+            else:
+                tails[lo] = v
+        table[code] = 2 * (len(seq) - len(tails))
+    return bytes(table)
+
+
+LINE_LC = _line_lc_table()
+
+# ROWVAL[tile * 16 + cell]: the tile's contribution to its row code
+# when standing on cell (0 unless the cell is in the tile's goal
+# row). COLVAL: same for the column code.
+ROWVAL = tuple(
+    (_POW5[c % 4] * (GOAL[t] % 4 + 1) if t and GOAL[t] // 4 == c // 4 else 0)
     for t in range(16)
     for c in range(16)
 )
-CV = tuple(
-    (_P5[c // 4] * ((t - 1) // 4 + 1) if t and (t - 1) % 4 == c % 4 else 0)
+COLVAL = tuple(
+    (_POW5[c // 4] * (GOAL[t] // 4 + 1) if t and GOAL[t] % 4 == c % 4 else 0)
     for t in range(16)
     for c in range(16)
 )
 
-# Pattern-database index geometry per tile:
-#   GR[tile]  = row-group slot in IX (0..3)
-#   GC4[tile] = column-group slot in IX (4..7)
-#   RSH[tile] = nibble shift of the tile's position in its row index
-#   CSH[tile] = nibble shift of the tile's transposed position in its
-#               column index
-# Built in pdb_mod.load_pdb, so lean-only batches do not pay for them.
-GR = None
-GC4 = None
-RSH = None
-CSH = None
-
-# Move-delta tables, built on first use so a batch solved entirely
-# by one search does not pay to build the other search's tables.
-# Lean tables are indexed by pair_code | tile (see PAIRS):
-#   MDEL[...]: Manhattan change when the tile moves into the
-#     blank's cell.
-#   HRD[...]: row line-code change for a horizontal move. VCD[...]:
-#     column line-code change for a vertical move.
-#   HRDIDX[...] / VCDIDX[...]: index of the HRD / VCD value in the
-#     code-delta list of RLT. CVP / CVM [tile * 16 + cell]: index
-#     of the tile's column-code contribution (added / removed) in
-#     the code-delta list of CLT. RVP / RVM: same for row codes.
-#   RLT[d * 625 + code] - 6: linear-conflict change of a line
-#     whose code moves by the d-th code delta of a same-line move.
-#     CLT[...]: same for a tile entering or leaving a line.
-#   PDBDEL[tile * 4 + kind]: (row-group slot, row-index change,
-#     column-group slot, column-index change) for the tile when
-#     the blank moves in direction kind (D, L, R, U). Blank deltas
-#     are -4, +1, -1, +4; transposed blank deltas are -1, +4, -4,
-#     +1.
-MDEL = None
-HRD = None
-VCD = None
-HRDIDX = None
-VCDIDX = None
-CVP = None
-CVM = None
-RVP = None
-RVM = None
-RLT = None
-CLT = None
-PDBDEL = None
-
-# Line-code deltas of a same-line move (the tile stays in its
-# line): +-4g, +-20g, +-100g for the tile's in-line goal
-# coordinate g.
-_D_R = (
-    0, 4, 8, 12, 16, 20, 40, 60, 80, 100, 200, 300, 400,
-    -4, -8, -12, -16, -20, -40, -60, -80, -100, -200, -300, -400,
-)
-# Line-code deltas of a tile entering or leaving a line: the
-# tile's line-code contributions and their negations.
-_D_C = (
-    0, 1, 2, 3, 4, 5, 10, 15, 20, 25, 50, 75, 100, 125, 250, 375,
-    500, -1, -2, -3, -4, -5, -10, -15, -20, -25, -50, -75, -100,
-    -125, -250, -375, -500,
-)
+# Per-(pair, tile) deltas, built on first lean use:
+#   DMD[pair*16 + t]: Manhattan change when tile t slides from the
+#     pair's new_blank into its blank.
+#   DRV[...]: row-code change of that slide (horizontal moves).
+#   DCV[...]: column-code change of that slide (vertical moves).
+# Conflict-penalty transitions are precomputed per code delta so a
+# slide's penalty change is three byte lookups:
+#   SAME_TAB[i * 625 + code] - 6: penalty change when a line code
+#     moves by the i-th same-line delta (tile stays in its line).
+#   CROSS_TAB[i * 625 + code] - 6: penalty change when a line code
+#     moves by the i-th crossing delta (tile enters/leaves a line).
+# DRV_OFF / DCV_OFF map a slide to its SAME_TAB row offset (row
+# index times 625, precomputed so the search adds instead of
+# multiplying); RV_PLUS_OFF / RV_MINUS_OFF / CV_PLUS_OFF /
+# CV_MINUS_OFF map a tile contribution (added or removed) to its
+# CROSS_TAB row offset.
+DMD = None
+DRV = None
+DCV = None
+DRV_OFF = None
+DCV_OFF = None
+RV_PLUS_OFF = None
+RV_MINUS_OFF = None
+CV_PLUS_OFF = None
+CV_MINUS_OFF = None
+SAME_TAB = None
+CROSS_TAB = None
 
 
-def _lc_transitions(deltas):
-    """LC change (+6) per line code for each code delta, as bytes.
+def _transition_table(deltas):
+    """Penalty change (+6) per line code for each code delta.
 
-    Entry d * 625 + code is LC[code + deltas[d]] - LC[code] + 6
-    wherever the moved code stays in range. Built with whole-table
-    integer subtraction: every byte of LC + 6 dominates the shifted
-    table bytewise, so no borrows cross byte boundaries.
+    Built with whole-table integer arithmetic: adding 6 to every
+    byte of the shifted table makes each byte dominate the
+    corresponding LINE_LC byte, so the subtraction never borrows
+    across byte boundaries. Entries whose moved code falls
+    outside 0..624 are never queried (a real slide always lands
+    on a valid code), so their padding values do not matter.
     """
-    lc_int = int.from_bytes(LC, "big")
-    six = int.from_bytes(bytes((6,)) * 625, "big")
+    base = int.from_bytes(LINE_LC, "big")
+    sixes = int.from_bytes(b"\x06" * 625, "big")
     parts = []
     for d in deltas:
         if d > 0:
-            shifted = LC[d:] + bytes(d)
+            shifted = LINE_LC[d:] + bytes(d)
         elif d < 0:
-            shifted = bytes(-d) + LC[:d]
+            shifted = bytes(-d) + LINE_LC[:d]
         else:
-            shifted = LC
+            shifted = LINE_LC
         parts.append(
-            (int.from_bytes(shifted, "big") + six - lc_int).to_bytes(
-                625, "big"
-            )
+            (int.from_bytes(shifted, "big") + sixes - base).to_bytes(625, "big")
         )
     return b"".join(parts)
 
 
-def _ensure_lean_tables():
-    global MDEL, HRD, VCD, HRDIDX, VCDIDX
-    global CVP, CVM, RVP, RVM, RLT, CLT
-    if MDEL is None:
-        MDEL = tuple(
-            MD[t * 16 + a] - MD[t * 16 + b]
+def _build_deltas():
+    global DMD, DRV, DCV, DRV_OFF, DCV_OFF
+    global RV_PLUS_OFF, RV_MINUS_OFF, CV_PLUS_OFF, CV_MINUS_OFF
+    global SAME_TAB, CROSS_TAB
+    if DMD is None:
+        DMD = tuple(
+            MDIST[t * 16 + a] - MDIST[t * 16 + b]
             for a, b in PAIRS
             for t in range(16)
         )
-        HRD = tuple(
-            RV[t * 16 + a] - RV[t * 16 + b]
+        DRV = tuple(
+            ROWVAL[t * 16 + a] - ROWVAL[t * 16 + b]
             for a, b in PAIRS
             for t in range(16)
         )
-        VCD = tuple(
-            CV[t * 16 + a] - CV[t * 16 + b]
+        DCV = tuple(
+            COLVAL[t * 16 + a] - COLVAL[t * 16 + b]
             for a, b in PAIRS
             for t in range(16)
         )
-        r_index = {v: i for i, v in enumerate(_D_R)}
-        c_index = {v: i for i, v in enumerate(_D_C)}
-        HRDIDX = tuple(r_index.get(v, 0) for v in HRD)
-        VCDIDX = tuple(r_index.get(v, 0) for v in VCD)
-        CVP = tuple(c_index[v] for v in CV)
-        CVM = tuple(c_index[-v] for v in CV)
-        RVP = tuple(c_index[v] for v in RV)
-        RVM = tuple(c_index[-v] for v in RV)
-        RLT = _lc_transitions(_D_R)
-        CLT = _lc_transitions(_D_C)
+        # Only the deltas a slide can actually produce: DRV on
+        # horizontal pairs, DCV on vertical pairs.
+        same_deltas = sorted(
+            {DRV[p * 16 + t] for p, (a, b) in enumerate(PAIRS)
+             if abs(a - b) == 1 for t in range(16)}
+            | {DCV[p * 16 + t] for p, (a, b) in enumerate(PAIRS)
+               if abs(a - b) == 4 for t in range(16)}
+        )
+        same_index = {v: i for i, v in enumerate(same_deltas)}
+        # Rows for the unused orientation of each pair are never
+        # consulted, so a default index is safe there.
+        # Store row offsets (index * 625) so the search's penalty
+        # lookups are an add and a byte fetch, with no multiply.
+        DRV_OFF = tuple(same_index.get(v, 0) * 625 for v in DRV)
+        DCV_OFF = tuple(same_index.get(v, 0) * 625 for v in DCV)
+        cross_deltas = sorted(
+            set(ROWVAL) | set(COLVAL)
+            | {-v for v in ROWVAL} | {-v for v in COLVAL}
+        )
+        cross_index = {v: i for i, v in enumerate(cross_deltas)}
+        RV_PLUS_OFF = tuple(cross_index[v] * 625 for v in ROWVAL)
+        RV_MINUS_OFF = tuple(cross_index[-v] * 625 for v in ROWVAL)
+        CV_PLUS_OFF = tuple(cross_index[v] * 625 for v in COLVAL)
+        CV_MINUS_OFF = tuple(cross_index[-v] * 625 for v in COLVAL)
+        SAME_TAB = _transition_table(same_deltas)
+        CROSS_TAB = _transition_table(cross_deltas)
+
+# ---------------------------------------------------------------------------
+# Routing constants and the predicted-saving table
+# ---------------------------------------------------------------------------
 
 INF = 10 ** 9
-LEAN_BUDGET = 2000      # per-board lean node budget before a PDB switch
-LEAN_BUDGET_LOADED = 300    # lean budget once the PDB is decoded
-LEAN_BUDGET_SINGLE = 20000  # lean budget for a single-board test
-PDB_DIRECT_SAV = 1000   # predicted lean-node saving that routes to PDB
-# Preload needs at least 3 unique solvable boards: with 1-2 boards a
-# single inflated saving estimate can fire the decode for a batch
-# the lean search finishes faster, and the per-board budget switch
-# still covers a genuinely hard board in a tiny batch.
-SAV_LOAD_TOTAL = 6000   # batch predicted saving that repays the decode
-SAV_LOAD_AVG = 1000     # per-board predicted saving for a decode batch
-SAV_LOAD_MAX_COUNT = 8  # largest unique-solvable count for that batch
-DEEP_MIN_H0 = 19        # uniformly deep batch: every root bound reaches
-DEEP_SAV_SUM = 4500     # uniformly deep batch: predicted saving reaches
-SAV_EXTREME = 8000      # single-board saving that always switches
+BUDGET_PLAIN = 2000     # lean nodes before a possible PDB switch
+BUDGET_LOADED = 50      # lean nodes once the PDB is already decoded
+BUDGET_SINGLE = 20000   # lean nodes when the batch has one solvable board
+DIRECT_SAVING = 1000    # predicted saving that goes straight to the PDB
+EXTREME_SAVING = 8000   # saving that switches even without a preload
+LOAD_TOTAL = 6000       # batch saving that repays decoding the tables
+LOAD_AVERAGE = 1000     # per-board saving required alongside LOAD_TOTAL
+LOAD_MAX_BOARDS = 8     # largest batch the preload rule considers
+DEEP_MIN_BOUND = 19     # uniformly deep batch: smallest root bound
+DEEP_TOTAL = 4500       # uniformly deep batch: total predicted saving
 
-# Predicted PDB saving per board, in lean-node units, indexed by
-# SAV[root MD+LC bound][linear-conflict bucket], where the bucket is
-# 0 for no conflicts, 1 for a conflict addition of 2, and 2 for 4 or
-# more. Fitted on benchmark boards spanning the hidden tests' depth
-# range: boards with conflicts at a middling bound are the ones the
-# lean search expands most, so they carry the largest savings.
-SAV = bytes.fromhex(
+# SAVING[(bound * 3 + bucket) * 2 .. +1] as a big-endian pair: the
+# predicted lean-node saving of the PDB search for a board whose
+# root MD+LC bound is `bound` (clamped to 30) and whose conflict
+# bucket is 0 (no conflicts), 1 (penalty 2) or 2 (penalty 4+).
+# Fitted on benchmark boards across the hidden depth range.
+SAVING = bytes.fromhex(
     "00000000000000000000000000000000000000000000000000000000000000"
     "000000000000000000000000e800e800e800e800e800e800e800e800e80041"
     "00e800e80085008500850090005400850085008500850225042e023603e906"
@@ -304,421 +305,394 @@ SAV = bytes.fromhex(
 )
 
 
-class _SwitchToPDB(Exception):
-    """Raised by the lean search when the node budget says: load the PDB."""
+def _saving(bound, lc):
+    bucket = 0 if lc == 0 else (1 if lc == 2 else 2)
+    i = ((bound if bound <= 30 else 30) * 3 + bucket) * 2
+    return (SAVING[i] << 8) | SAVING[i + 1]
 
 
-
-_PDB = None
-_PDB_MOD = None
-_PDB_TRIED = False
+class _Switch(Exception):
+    """Raised by the lean search when its budget says: use the PDB."""
 
 
-def _ensure_pdb():
-    """Import pdb_mod and decode its tables on first PDB use.
+# ---------------------------------------------------------------------------
+# Lean search: IDA* over Manhattan distance + linear conflicts
+# ---------------------------------------------------------------------------
 
-    The PDB blob and search live in pdb_mod.py so that a batch
-    solved entirely by the lean search never pays to compile them.
-    Returns True when the PDB search is ready; False (once, cached)
-    when pdb_mod cannot be imported or decoded, in which case every
-    board stays on the lean search.
+def _solve_lean(blank, pos, md0, budget, may_switch=True, root=None):
+    """Return (canonical answer, nodes expanded).
+
+    Raises _Switch once the node count reaches `budget` when
+    `may_switch` holds; otherwise searches on past the budget.
+    `pos[tile]` is the tile's cell. The caller guarantees md0 > 0.
+    `root`, when given, is the board's cached _root_features
+    tuple; its line codes are copied because a _Switch exit can
+    leave the working copies mid-slide.
     """
-    global _PDB, _PDB_MOD, _PDB_TRIED
-    if _PDB is not None:
-        return True
-    if _PDB_TRIED:
-        return False
-    _PDB_TRIED = True
-    try:
-        import pdb_mod
-    except Exception:
-        try:
-            _f = globals().get("__file__") or sys.argv[0]
-            _d = os.path.dirname(os.path.abspath(_f))
-            if _d not in sys.path:
-                sys.path.insert(0, _d)
-            import pdb_mod
-        except Exception:
-            return False
-    try:
-        pdb_mod.load_pdb()
-    except Exception:
-        return False
-    _PDB_MOD = pdb_mod
-    _PDB = True
-    return True
-
-
-# --------------------------------------------------------------------------
-# Lean solver: IDA* with incremental Manhattan + linear conflicts
-# --------------------------------------------------------------------------
-
-def _solve_lean(board, blank, pos, md0, limit, switch_ok=True):
-    """Solve with MD+LC IDA*. Returns (answer, nodes_expanded).
-
-    When `switch_ok` holds, raises _SwitchToPDB as the node count
-    reaches `limit` (limit >= 1); otherwise the search continues
-    past the limit in place, so no work is discarded. `pos[tile]`
-    is the tile's cell; `board` is the packed nibble integer.
-    """
-    _ensure_lean_tables()
-    rowidx = [0, 0, 0, 0]
-    colidx = [0, 0, 0, 0]
-    lc0 = 0
-    for t in range(1, 16):
-        cell = pos[t]
-        rowidx[cell >> 2] += RV[t * 16 + cell]
-        colidx[cell & 3] += CV[t * 16 + cell]
-    lc0 = 0
-    for i in range(4):
-        lc0 += LC[rowidx[i]] + LC[colidx[i]]
+    _build_deltas()
+    if root is None:
+        rowcode = [0, 0, 0, 0]
+        colcode = [0, 0, 0, 0]
+        for t in range(1, 16):
+            cell = pos[t]
+            rowcode[cell >> 2] += ROWVAL[t * 16 + cell]
+            colcode[cell & 3] += COLVAL[t * 16 + cell]
+        lc0 = 0
+        for i in range(4):
+            lc0 += LINE_LC[rowcode[i]] + LINE_LC[colcode[i]]
+    else:
+        lc0 = root[1]
+        rowcode = list(root[2])
+        colcode = list(root[3])
 
     tiles = [0] * 16
     for t in range(1, 16):
         tiles[pos[t]] = t
-    path = [None] * 128
-    found_g = 0
-    nodes = 0
+    path = [""] * 128
+    state = [0, 0]  # nodes expanded, depth of the found solution
     bound = md0 + lc0
 
-    # The caller guarantees g + md + lc <= bound at entry (the root
-    # bound is md0 + lc0); children over the bound are priced here
-    # without a recursive call, so line codes are only updated for
-    # children that will actually be expanded.
-    def dfs_plain(b, g, md, lc, prev,
-                  MV=MV, RV=RV, CV=CV, MDEL=MDEL, HRD=HRD, VCD=VCD,
-                  HRDIDX=HRDIDX, VCDIDX=VCDIDX, CVP=CVP, CVM=CVM,
-                  RVP=RVP, RVM=RVM, RLT=RLT, CLT=CLT, INF=INF,
-                  rowidx=rowidx, colidx=colidx, tiles=tiles,
-                  path=path, limit=limit, counting=switch_ok):
-        nonlocal nodes, found_g
+    def dfs(b, g, md, lc, prev,
+            SLIM=SLIM, DMD=DMD, DRV=DRV, DCV=DCV, ROWVAL=ROWVAL,
+            COLVAL=COLVAL, DRV_OFF=DRV_OFF, DCV_OFF=DCV_OFF,
+            RV_PLUS_OFF=RV_PLUS_OFF, RV_MINUS_OFF=RV_MINUS_OFF,
+            CV_PLUS_OFF=CV_PLUS_OFF, CV_MINUS_OFF=CV_MINUS_OFF,
+            SAME_TAB=SAME_TAB, CROSS_TAB=CROSS_TAB,
+            INF=INF, rowcode=rowcode, colcode=colcode,
+            tiles=tiles, path=path, state=state,
+            budget=budget, may_switch=may_switch):
         if md == 0:
-            found_g = g
+            state[1] = g
             return -1
-        if counting:
-            nodes += 1
-            if nodes == limit:
-                raise _SwitchToPDB
+        if may_switch:
+            state[0] += 1
+            if state[0] == budget:
+                raise _Switch
         best = INF
+        g1 = g + 1
         rb = b >> 2
         cb = b & 3
-        g1 = g + 1
-        for nb, ch, kind, rnb, cnb, paircode, _shnb, _smask in MV[b]:
-            if nb == prev:
-                continue
+        for nb, ch, kind, pair in SLIM[b * 17 + prev]:
             t = tiles[nb]
+            idx = pair | t
+            # Manhattan first: a child that breaks the bound on
+            # Manhattan distance alone never touches the conflict
+            # bookkeeping. g1 + nmd lower-bounds the child's true
+            # f, so it is a safe next-bound candidate.
+            nmd = md + DMD[idx]
+            f_md = g1 + nmd
+            if f_md > bound:
+                if f_md < best:
+                    best = f_md
+                continue
             t16 = t << 4
-            tidx = paircode | t
-            if 1 <= kind <= 2:
-                # Horizontal move: one row line, two column lines.
-                oc_r = rowidx[rb]
-                oc_c1 = colidx[cb]
-                oc_c2 = colidx[cnb]
-                delta = (
-                    RLT[HRDIDX[tidx] * 625 + oc_r]
-                    + CLT[CVP[t16 + b] * 625 + oc_c1]
-                    + CLT[CVM[t16 + nb] * 625 + oc_c2]
+            if kind == 1 or kind == 2:
+                # Horizontal slide: the tile stays in row rb and
+                # moves between columns cb and cnb.
+                cnb = nb & 3
+                oc_r = rowcode[rb]
+                oc_a = colcode[cb]
+                oc_b = colcode[cnb]
+                nlc = lc + (
+                    SAME_TAB[DRV_OFF[idx] + oc_r]
+                    + CROSS_TAB[CV_PLUS_OFF[t16 + b] + oc_a]
+                    + CROSS_TAB[CV_MINUS_OFF[t16 + nb] + oc_b]
                     - 18
                 )
-                nmd = md + MDEL[tidx]
-                nlc = lc + delta
-                cf = g1 + nmd + nlc
-                if cf > bound:
-                    if cf < best:
-                        best = cf
+                f = f_md + nlc
+                if f > bound:
+                    if f < best:
+                        best = f
                     continue
-                rowidx[rb] = oc_r + HRD[tidx]
-                colidx[cb] = oc_c1 + CV[t16 + b]
-                colidx[cnb] = oc_c2 - CV[t16 + nb]
+                rowcode[rb] = oc_r + DRV[idx]
+                colcode[cb] = oc_a + COLVAL[t16 + b]
+                colcode[cnb] = oc_b - COLVAL[t16 + nb]
                 path[g] = ch
                 tiles[b] = t
                 tiles[nb] = 0
-                r = dfs_plain(nb, g1, nmd, nlc, b)
+                r = dfs(nb, g1, nmd, nlc, b)
                 tiles[b] = 0
                 tiles[nb] = t
-                rowidx[rb] = oc_r
-                colidx[cb] = oc_c1
-                colidx[cnb] = oc_c2
-                if r < 0:
-                    return -1
-                if r < best:
-                    best = r
+                rowcode[rb] = oc_r
+                colcode[cb] = oc_a
+                colcode[cnb] = oc_b
             else:
-                # Vertical move: two row lines, one column line.
-                oc_c = colidx[cb]
-                oc_r1 = rowidx[rb]
-                oc_r2 = rowidx[rnb]
-                delta = (
-                    RLT[VCDIDX[tidx] * 625 + oc_c]
-                    + CLT[RVP[t16 + b] * 625 + oc_r1]
-                    + CLT[RVM[t16 + nb] * 625 + oc_r2]
+                # Vertical slide: the tile stays in column cb and
+                # moves between rows rb and rnb.
+                rnb = nb >> 2
+                oc_c = colcode[cb]
+                oc_a = rowcode[rb]
+                oc_b = rowcode[rnb]
+                nlc = lc + (
+                    SAME_TAB[DCV_OFF[idx] + oc_c]
+                    + CROSS_TAB[RV_PLUS_OFF[t16 + b] + oc_a]
+                    + CROSS_TAB[RV_MINUS_OFF[t16 + nb] + oc_b]
                     - 18
                 )
-                nmd = md + MDEL[tidx]
-                nlc = lc + delta
-                cf = g1 + nmd + nlc
-                if cf > bound:
-                    if cf < best:
-                        best = cf
+                f = f_md + nlc
+                if f > bound:
+                    if f < best:
+                        best = f
                     continue
-                colidx[cb] = oc_c + VCD[tidx]
-                rowidx[rb] = oc_r1 + RV[t16 + b]
-                rowidx[rnb] = oc_r2 - RV[t16 + nb]
+                colcode[cb] = oc_c + DCV[idx]
+                rowcode[rb] = oc_a + ROWVAL[t16 + b]
+                rowcode[rnb] = oc_b - ROWVAL[t16 + nb]
                 path[g] = ch
                 tiles[b] = t
                 tiles[nb] = 0
-                r = dfs_plain(nb, g1, nmd, nlc, b)
+                r = dfs(nb, g1, nmd, nlc, b)
                 tiles[b] = 0
                 tiles[nb] = t
-                colidx[cb] = oc_c
-                rowidx[rb] = oc_r1
-                rowidx[rnb] = oc_r2
-                if r < 0:
-                    return -1
-                if r < best:
-                    best = r
+                colcode[cb] = oc_c
+                rowcode[rb] = oc_a
+                rowcode[rnb] = oc_b
+            if r < 0:
+                return -1
+            if r < best:
+                best = r
         return best
 
     while True:
-        r = dfs_plain(blank, 0, md0, lc0, 16)
+        r = dfs(blank, 0, md0, lc0, 16)
         if r < 0:
-            return "".join(path[:found_g]), nodes
+            return "".join(path[:state[1]]), state[0]
         bound = r
 
+# ---------------------------------------------------------------------------
+# Pattern-database search (lazy, in pdb_mod.py)
+# ---------------------------------------------------------------------------
 
-# --------------------------------------------------------------------------
-# PDB solver: IDA* guided by the 4-4-4-3 additive pattern database
-# --------------------------------------------------------------------------
+_pdb_mod = None
+_pdb_ready = False
+_pdb_tried = False
 
-def _solve_pdb(board, blank, pos, md0):
-    """Solve with the PDB search in pdb_mod (imported on first use).
 
-    Raises when pdb_mod is unavailable; _solve_with_pdb catches
-    that and falls back to the lean search.
+def _load_pdb():
+    """Import pdb_mod and decode its tables on first PDB use.
+
+    Returns True when the PDB search is ready. A failed import or
+    decode is cached, and every board then stays on the lean
+    search.
     """
-    if not _ensure_pdb():
-        raise RuntimeError("pdb_mod unavailable")
-    return _PDB_MOD.solve_pdb(board, blank, pos, md0, MV, TPOS)
-
-
-# --------------------------------------------------------------------------
-# Board driver and program entry
-# --------------------------------------------------------------------------
-
-_cache = {}
-_batch_total = 0
-_pdb_worth = False
-_unique_solvable = 0
-
-
-def _solve_with_pdb(board, blank, pos, md0):
+    global _pdb_mod, _pdb_ready, _pdb_tried
+    if _pdb_ready:
+        return True
+    if _pdb_tried:
+        return False
+    _pdb_tried = True
     try:
-        return _solve_pdb(board, blank, pos, md0)
+        import pdb_mod
     except Exception:
-        answer, _ = _solve_lean(board, blank, pos, md0, INF)
+        try:
+            here = os.path.dirname(os.path.abspath(__file__))
+            if here not in sys.path:
+                sys.path.insert(0, here)
+            import pdb_mod
+        except Exception:
+            return False
+    try:
+        pdb_mod.load_tables()
+    except Exception:
+        return False
+    _pdb_mod = pdb_mod
+    _pdb_ready = True
+    return True
+
+
+def _solve_pdb(blank, pos):
+    if not _load_pdb():
+        raise RuntimeError("pdb_mod unavailable")
+    return _pdb_mod.solve(blank, pos, SLIM, TRANSPOSE)
+
+
+def _solve_pdb_or_lean(blank, pos, md0):
+    try:
+        return _solve_pdb(blank, pos)
+    except Exception:
+        answer, _ = _solve_lean(blank, pos, md0, INF, may_switch=False)
         return answer
 
 
-def _sav_est(h0, lc0):
-    bucket = 0 if lc0 == 0 else (1 if lc0 == 2 else 2)
-    i = ((h0 if h0 <= 30 else 30) * 3 + bucket) * 2
-    return (SAV[i] << 8) | SAV[i + 1]
-
+# ---------------------------------------------------------------------------
+# Solvability, root bounds, batch pre-scan
+# ---------------------------------------------------------------------------
 
 def _solvable(tiles):
-    """Solvability by inversion parity (4-wide board)."""
-    blank = tiles.index(0)
-    mask = 0
+    """Parity test: on a 4-wide board a position is solvable iff
+    inversion parity plus the blank's row counted from the bottom
+    (1-based) is odd."""
+    seen = 0
     parity = 0
-    for t in tiles:
-        if t:
-            parity ^= (mask >> (t + 1)).bit_count() & 1
-            mask |= 1 << t
-    return (parity + 4 - (blank >> 2)) & 1 == 1
-
-
-def _root_bound(tiles):
-    """(Root MD+LC bound, linear-conflict part) of a board.
-
-    Returns (-1, 0) when the board is unsolvable.
-    """
-    pos = [0] * 16
-    blank = 0
+    blank_row = 0
     for cell, t in enumerate(tiles):
-        pos[t] = cell
         if t == 0:
-            blank = cell
-    if not _solvable(tiles):
-        return -1, 0
-    md0 = 0
-    rowidx = [0, 0, 0, 0]
-    colidx = [0, 0, 0, 0]
+            blank_row = cell >> 2
+        else:
+            # Earlier tiles larger than t each form an inversion.
+            parity ^= ((seen >> (t + 1)).bit_count() & 1)
+            seen |= 1 << t
+    return (parity + (4 - blank_row)) & 1 == 1
+
+
+def _root_features(pos):
+    """(Manhattan distance, conflict penalty, row codes, column
+    codes) of a board. The pre-scan caches this per unique board
+    so the per-board search never prices the same root twice."""
+    md = 0
+    rowcode = [0, 0, 0, 0]
+    colcode = [0, 0, 0, 0]
     for t in range(1, 16):
         cell = pos[t]
-        md0 += MD[t * 16 + cell]
-        rowidx[cell >> 2] += RV[t * 16 + cell]
-        colidx[cell & 3] += CV[t * 16 + cell]
-    lc0 = 0
+        md += MDIST[t * 16 + cell]
+        rowcode[cell >> 2] += ROWVAL[t * 16 + cell]
+        colcode[cell & 3] += COLVAL[t * 16 + cell]
+    lc = 0
     for i in range(4):
-        lc0 += LC[rowidx[i]] + LC[colidx[i]]
-    return md0 + lc0, lc0
+        lc += LINE_LC[rowcode[i]] + LINE_LC[colcode[i]]
+    return md, lc, rowcode, colcode
 
 
-def _maybe_preload_pdb(boards):
-    """Scan the batch and decode the PDB up front when it repays.
+_answers = {}
+_root_cache = {}
+_unique_solvable = 0
+_preload_worth = False
 
-    The scan totals the predicted PDB saving over the batch's
-    unique solvable boards. The tables are decoded up front for a
-    small batch whose predicted saving repays the decode, or a
-    small batch whose boards are uniformly deep. Shallow batches
-    never decode it: their boards stay at depth 22 or less, so
-    their predicted savings stay below both bars. The scan also
-    records the unique solvable count, which the per-board
-    routing consults. A batch with more unique solvable boards
-    than either bar allows is settled by a parity-only count.
+
+def _prescan(boards):
+    """Count unique solvable boards and maybe decode the PDB.
+
+    The tables are decoded up front for a small batch whose total
+    predicted saving repays the decode, or a small batch whose
+    boards are uniformly deep. Preloading needs at least three
+    unique solvable boards: in a one- or two-board batch a single
+    inflated estimate could fire the decode for work the lean
+    search finishes faster, and the per-board budget switch still
+    covers a genuinely hard board there.
     """
-    global _pdb_worth, _unique_solvable
+    global _unique_solvable, _preload_worth
     seen = set()
     uniq = []
     for tiles in boards:
-        key = tuple(tiles)
+        key = bytes(tiles)
         if key not in seen:
             seen.add(key)
             uniq.append(tiles)
-    if len(uniq) > SAV_LOAD_MAX_COUNT:
-        count = 0
-        for tiles in uniq:
-            if _solvable(tiles):
-                count += 1
-        _unique_solvable = count
-        _pdb_worth = False
-        if count > SAV_LOAD_MAX_COUNT:
-            return
     count = 0
-    sav_sum = 0
-    min_h0 = None
+    total_saving = 0
+    min_bound = None
     for tiles in uniq:
-        h0, lc0 = _root_bound(tiles)
-        if h0 < 0:
+        if not _solvable(tiles):
             continue
+        pos = [0] * 16
+        for cell, t in enumerate(tiles):
+            pos[t] = cell
+        root = _root_features(pos)
+        _root_cache[bytes(tiles)] = root
+        md, lc = root[0], root[1]
+        bound = md + lc
         count += 1
-        sav_sum += _sav_est(h0, lc0)
-        if min_h0 is None or h0 < min_h0:
-            min_h0 = h0
+        total_saving += _saving(bound, lc)
+        if min_bound is None or bound < min_bound:
+            min_bound = bound
     _unique_solvable = count
-    _pdb_worth = bool(
-        count
+    _preload_worth = bool(
+        3 <= count <= LOAD_MAX_BOARDS
         and (
             (
-                3 <= count <= SAV_LOAD_MAX_COUNT
-                and sav_sum >= SAV_LOAD_TOTAL
-                and sav_sum >= SAV_LOAD_AVG * count
+                total_saving >= LOAD_TOTAL
+                and total_saving >= LOAD_AVERAGE * count
             )
             or (
-                3 <= count <= 6
-                and min_h0 >= DEEP_MIN_H0
-                and sav_sum >= DEEP_SAV_SUM
+                count <= 6
+                and min_bound >= DEEP_MIN_BOUND
+                and total_saving >= DEEP_TOTAL
             )
         )
     )
-    if _pdb_worth:
-        _ensure_pdb()
+    if _preload_worth:
+        _load_pdb()
 
 
 def _solve_board(tiles):
-    board = 0
+    key = bytes(tiles)
+    hit = _answers.get(key)
+    if hit is not None:
+        return hit
+    if not _solvable(tiles):
+        _answers[key] = "unsolvable"
+        return "unsolvable"
     pos = [0] * 16
     blank = 0
     for cell, t in enumerate(tiles):
-        board |= t << SH[cell]
         pos[t] = cell
         if t == 0:
             blank = cell
-    hit = _cache.get(board)
-    if hit is not None:
-        return hit
-
-    if not _solvable(tiles):
-        _cache[board] = "unsolvable"
-        return "unsolvable"
-
-    md0 = 0
-    for t in range(1, 16):
-        md0 += MD[t * 16 + pos[t]]
+    root = _root_cache.get(key)
+    if root is None:
+        root = _root_features(pos)
+    md0, lc0 = root[0], root[1]
     if md0 == 0:
-        _cache[board] = ""
+        _answers[key] = ""
         return ""
-
-    # Root bound of the lean heuristic, used only to route this board.
-    rowidx = [0, 0, 0, 0]
-    colidx = [0, 0, 0, 0]
-    for t in range(1, 16):
-        cell = pos[t]
-        rowidx[cell >> 2] += RV[t * 16 + cell]
-        colidx[cell & 3] += CV[t * 16 + cell]
-    lc0 = 0
-    for i in range(4):
-        lc0 += LC[rowidx[i]] + LC[colidx[i]]
-    h0 = md0 + lc0
-    sav = _sav_est(h0, lc0)
-
-    if _PDB is not None:
-        if sav >= PDB_DIRECT_SAV:
-            answer = _solve_with_pdb(board, blank, pos, md0)
+    saving = _saving(md0 + lc0, lc0)
+    if _pdb_ready:
+        if saving >= DIRECT_SAVING:
+            answer = _solve_pdb_or_lean(blank, pos, md0)
         else:
             try:
                 answer, _ = _solve_lean(
-                    board, blank, pos, md0, LEAN_BUDGET_LOADED
+                    blank, pos, md0, BUDGET_LOADED, root=root
                 )
-            except _SwitchToPDB:
-                answer = _solve_with_pdb(board, blank, pos, md0)
+            except _Switch:
+                answer = _solve_pdb_or_lean(blank, pos, md0)
     elif _unique_solvable <= 1:
         try:
             answer, _ = _solve_lean(
-                board, blank, pos, md0, LEAN_BUDGET_SINGLE
+                blank, pos, md0, BUDGET_SINGLE, root=root
             )
-        except _SwitchToPDB:
-            answer = _solve_with_pdb(board, blank, pos, md0)
+        except _Switch:
+            answer = _solve_pdb_or_lean(blank, pos, md0)
     else:
-        # Switch to the PDB search at the lean budget only when
-        # this board's predicted saving repays the decode;
-        # otherwise the lean search continues past the budget
-        # in place.
-        switch_ok = _pdb_worth or sav >= SAV_EXTREME
+        # Switch at the budget only when this board's predicted
+        # saving repays the decode; otherwise keep searching in
+        # place past the budget.
+        may_switch = _preload_worth or saving >= EXTREME_SAVING
         try:
             answer, _ = _solve_lean(
-                board, blank, pos, md0, LEAN_BUDGET, switch_ok
+                blank, pos, md0, BUDGET_PLAIN, may_switch, root
             )
-        except _SwitchToPDB:
-            answer = _solve_with_pdb(board, blank, pos, md0)
-    _cache[board] = answer
+        except _Switch:
+            answer = _solve_pdb_or_lean(blank, pos, md0)
+    _answers[key] = answer
     return answer
 
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
 
 def _io_paths():
     if len(sys.argv) >= 3:
         return sys.argv[1], sys.argv[2]
-    idir = os.environ.get("MFP_INPUT_DIR", "/input")
-    odir = os.environ.get("MFP_OUTPUT_DIR", "/output")
-    for name in os.listdir(idir):
+    in_dir = os.environ.get("MFP_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MFP_OUTPUT_DIR", "/output")
+    for name in os.listdir(in_dir):
         if name.endswith(".in"):
             return (
-                os.path.join(idir, name),
-                os.path.join(odir, name[:-3] + ".out"),
+                os.path.join(in_dir, name),
+                os.path.join(out_dir, name[:-3] + ".out"),
             )
     raise FileNotFoundError("no .in file in input directory")
 
 
 def main():
-    global _batch_total
     in_path, out_path = _io_paths()
     with open(in_path, "rb") as f:
         data = f.read()
     nums = list(map(int, data.split()))
     total = nums[0]
-    _batch_total = total
     boards = [nums[1 + 16 * i:17 + 16 * i] for i in range(total)]
-    _maybe_preload_pdb(boards)
+    _prescan(boards)
     answers = [_solve_board(tiles) for tiles in boards]
     out = ("\n".join(answers) + "\n").encode() if answers else b""
     fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
@@ -726,7 +700,7 @@ def main():
         os.write(fd, out)
     finally:
         os.close(fd)
-    # Skip interpreter shutdown work; the output is already written.
+    # Output is written; skip interpreter shutdown work.
     os._exit(0)
 
 
